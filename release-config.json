@@ -1,5 +1,10 @@
 {
-  "series": ["dps", "copw"],
-  "pilot_post_ids": [],
-  "start_at": null
+  "series": [
+    "dps",
+    "copw"
+  ],
+  "pilot_post_ids": [
+    "176914600"
+  ],
+  "start_at": "2026-12-17T04:07:31Z"
 }
