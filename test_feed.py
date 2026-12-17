@@ -44,5 +44,18 @@ class FeedTests(unittest.TestCase):
         self.assertEqual(xml.findtext("channel/item/pubDate"), "Thu, 17 Dec 2026 06:30:00 GMT")
         self.assertEqual(xml.findall("channel/item")[1].findtext("title"), "Divine Pet Supplier - Chapter 12A")
 
+    def test_public_unlock_controls_cutoff_and_rss_date(self):
+        records = [post(101, "COPW Chapter 10", date="2026-12-07T10:49:06Z"),
+                   post(102, "COPW Chapter 11", public=False)]
+        cfg = {"series":["copw"], "start_at":"2026-12-10T00:00:00Z",
+               "verified_public_release_dates":{"101":"2026-12-11T15:30:00Z","102":"2026-12-18T00:00:00Z"}}
+        items = ET.fromstring(render(select(records, cfg, NOW))).findall("channel/item")
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0].findtext("pubDate"), "Fri, 11 Dec 2026 15:30:00 GMT")
+        cfg["start_at"] = "2026-12-17T04:07:31Z"
+        self.assertEqual(select(records, cfg, NOW), [])
+        cfg["pilot_post_ids"] = ["101"]
+        self.assertEqual(len(select(records, cfg, NOW)), 1)
+
 if __name__ == "__main__":
     unittest.main()
