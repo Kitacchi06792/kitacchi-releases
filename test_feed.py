@@ -25,7 +25,8 @@ class FeedTests(unittest.TestCase):
         items = root.findall("channel/item")
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0].findtext("title"), "Divine Pet Supplier - Chapter 1")
-        self.assertEqual(items[0].findtext("guid"), "patreon:post:101")
+        self.assertEqual(items[0].findtext("guid"), items[0].findtext("link"))
+        self.assertEqual(items[0].find("guid").get("isPermaLink"), "true")
         self.assertNotIn("?", items[0].findtext("link"))
 
     def test_cutoff_dedupe_date_sort_and_host(self):

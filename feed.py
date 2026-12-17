@@ -143,26 +143,26 @@ def select(posts, config, now):
             result.append(pick)
             seen.add(post_id)
             chapters.add((series, chapter))
-    return result[:100]
+    return result
 
 def render(items):
     root = ET.Element("rss", version="2.0")
     channel = ET.SubElement(root, "channel")
     ET.SubElement(channel, "title").text = "Kitacchi TL - Public Chapter Releases"
-    ET.SubElement(channel, "link").text = PROFILE
-    ET.SubElement(channel, "description").text = "Public Patreon chapter releases from Kitacchi TL."
+    ET.SubElement(channel, "link").text = "https://www.patreon.com/cw/KitacchiTL"
+    ET.SubElement(channel, "description").text = "English chapter releases from Kitacchi TL: Divine Pet Supplier, Chronicles of Primordial Wars, and Qingshan. Read the public chapters on Patreon without signing in."
     ET.SubElement(channel, "language").text = "en"
     ET.SubElement(channel, f"{{{ATOM}}}link", href=FEED, rel="self", type="application/rss+xml")
     if items:
-        ET.SubElement(channel, "lastBuildDate").text = format_datetime(items[0][0], usegmt=True)
+        ET.SubElement(channel, "pubDate").text = format_datetime(items[0][0], usegmt=True)
     for when, post_id, series, chapter, url in items:
         item = ET.SubElement(channel, "item")
         name = SERIES[series]
         ET.SubElement(item, "title").text = f"{name} - Chapter {chapter}"
         ET.SubElement(item, "link").text = url
-        ET.SubElement(item, "guid", isPermaLink="false").text = f"patreon:post:{post_id}"
+        ET.SubElement(item, "guid", isPermaLink="true").text = url
         ET.SubElement(item, "pubDate").text = format_datetime(when, usegmt=True)
-        ET.SubElement(item, "description").text = f"Public release of {name}, Chapter {chapter}."
+        ET.SubElement(item, "description").text = f"Read {name}, Chapter {chapter}, free on Patreon."
     ET.indent(root)
     return ET.tostring(root, encoding="utf-8", xml_declaration=True) + b"\n"
 
@@ -182,7 +182,7 @@ def main():
         posts = get_posts(token, os.getenv("PATREON_CAMPAIGN_ID", ""))
         if not gated:
             probe = select(posts, {"series":config["series"], "start_at":"2000-01-01T00:00:00Z"}, now)
-            print(f"Authenticated Kitacchi TL Patreon API; {len(probe)} eligible public releases (up to 100). No releases published during this check.")
+            print(f"Authenticated Kitacchi TL Patreon API; {len(probe)} eligible public releases. No releases published during this check.")
             for when, post_id, code, chapter, url in probe[:5]:
                 print(f"Public candidate: {SERIES[code]} Chapter {chapter}, {when.isoformat()}, {url}")
     elif gated:
