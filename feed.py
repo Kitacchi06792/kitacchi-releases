@@ -3,6 +3,7 @@ import argparse
 import json
 import os
 import re
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from email.utils import format_datetime
 from pathlib import Path
@@ -103,6 +104,60 @@ def chapter_id(raw):
         return f"{int(number)}.{int(match[1])}{match[2].upper()}"
     return f"{int(match[1])}{match[2].upper()}"
 
+def visibility_stamp(page, post_id):
+    """Extract only this signed-out post's visibility timestamp from its metadata."""
+    # The page embeds the same JSON in escaped Next.js script strings.
+    page = re.sub(r'\\+(?=")', '', page)
+    prefix = r'"id":"'+re.escape(post_id)+r'","type":"post","attributes":\{'
+    if not re.fullmatch(r"[0-9]+", post_id):
+        raise ValueError("Invalid Patreon post ID.")
+    values = set()
+    for m in re.finditer(prefix, page):
+        header = page[m.end():m.end()+3500]
+        stamp = re.match(
+            r'^"attachments_preview_metadata":.*?,"change_visibility_at":(null|"[^"]+")'
+            r'.*?,"current_user_can_view":(true|false)', header, re.S,
+        )
+        if stamp:
+            if stamp[2] != "true":
+                raise ValueError(f"Patreon post {post_id} is not readable signed out.")
+            values.add(json.loads(stamp[1]))
+    if len(values) != 1:
+        raise ValueError(f"Could not verify the public release date for Patreon post {post_id}.")
+    value = values.pop()
+    return iso(value) if value is not None else None
+
+def dated_posts(posts, config):
+    """Use the scheduled public unlock when present, without sending credentials."""
+    overrides = config.get("verified_public_release_dates", {})
+    codes = set(config.get("series", []))
+    def date_post(post):
+        attrs = post.get("attributes") or {}
+        m = TITLE.match((attrs.get("title") or "").strip())
+        post_id = str(post.get("id", ""))
+        if post.get("type") != "post" or attrs.get("is_public") is not True or not m or m[1].lower() not in codes:
+            return post
+        url = clean_post_url(attrs.get("url"), post_id)
+        if not url or not re.fullmatch(r"[0-9]+", post_id) or not attrs.get("published_at"):
+            return post
+        if post_id in overrides:
+            unlocked = iso(overrides[post_id])
+        else:
+            # Anonymous, fixed-host request. Never forward the creator token or follow redirects.
+            request = Request(url, headers={"Accept": "text/html", "User-Agent": "Mozilla/5.0"})
+            opener = build_opener(NoRedirect)
+            with opener.open(request, timeout=20) as response:
+                page = response.read(8_000_001)
+            if len(page) > 8_000_000:
+                raise ValueError(f"Patreon post {post_id} exceeded the metadata page limit.")
+            unlocked = visibility_stamp(page.decode("utf-8"), post_id)
+        published = iso(attrs["published_at"])
+        if unlocked is not None and unlocked < published:
+            raise ValueError(f"Patreon post {post_id} has inconsistent release dates.")
+        return {**post, "attributes": {**attrs, "public_release_at": (unlocked or published).isoformat()}}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        return list(pool.map(date_post, posts))
+
 def select(posts, config, now):
     cutoff = iso(config["start_at"]) if config.get("start_at") else None
     pilots = set(map(str, config.get("pilot_post_ids", [])))
@@ -123,7 +178,7 @@ def select(posts, config, now):
         p_id = str(post.get("id", ""))
         if not p_id.isascii() or not p_id.isdecimal() or not attrs.get("published_at"):
             continue
-        when = iso(attrs["published_at"])
+        when = iso(attrs.get("public_release_at") or attrs["published_at"])
         if when > now or (p_id not in pilots and (cutoff is None or when < cutoff)):
             continue
         url = clean_post_url(attrs.get("url"), p_id)
@@ -173,7 +228,7 @@ def main():
     if args.fixture:
         posts = json.loads(args.fixture.read_text(encoding="utf-8"))
     elif token:
-        posts = get_posts(token, os.getenv("PATREON_CAMPAIGN_ID", ""))
+        posts = dated_posts(get_posts(token, os.getenv("PATREON_CAMPAIGN_ID", "")), config)
         if not gated:
             probe = select(posts, {"series":config["series"], "start_at":"2000-01-01T00:00:00Z"}, now)
             print(f"Authenticated Kitacchi TL Patreon API; {len(probe)} eligible public releases (up to 100). No releases published during this check.")
