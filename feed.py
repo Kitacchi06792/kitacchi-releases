@@ -28,8 +28,33 @@ class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
 
+def find_campaign(token, opener):
+    """Match the campaign's public URL, never fall back to an unrelated account."""
+    request = Request(
+        API + "campaigns?" + urlencode({"fields[campaign]": "url,vanity"}),
+        headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+    )
+    with opener.open(request, timeout=25) as response:
+        payload = json.load(response)
+    found = []
+    for item in payload.get("data", []):
+        if item.get("type") != "campaign":
+            continue
+        a = item.get("attributes") or {}
+        page = urlsplit(a.get("url") or "")
+        vanity = (a.get("vanity") or "").casefold()
+        path = page.path.strip("/").casefold()
+        if page.scheme == "https" and page.netloc.casefold() in ("www.patreon.com", "patreon.com"):
+            if path in ("kitacchitl", "c/kitacchitl") or vanity == "kitacchitl":
+                found.append(str(item.get("id", "")))
+    if len(found) != 1:
+        raise ValueError("Could not uniquely verify the KitacchiTL Patreon campaign.")
+    return found[0]
+
 def get_posts(token, campaign):
     """Read only documented post metadata; never fetch bodies or member data."""
+    opener = build_opener(NoRedirect)
+    campaign = campaign or find_campaign(token, opener)
     if not re.fullmatch(r"[0-9]+", campaign):
         raise ValueError("Set PATREON_CAMPAIGN_ID to a numeric campaign ID.")
     endpoint = f"/api/oauth2/v2/campaigns/{campaign}/posts"
@@ -37,7 +62,6 @@ def get_posts(token, campaign):
         "fields[post]": "title,url,published_at,is_public",
         "page[count]": "50",
     })
-    opener = build_opener(NoRedirect)
     seen = set()
     posts = []
     while url:
@@ -143,16 +167,23 @@ def main():
     parser.add_argument("--out", type=Path, default=Path("public/feed.xml"))
     args = parser.parse_args()
     config = json.loads(args.config.read_text(encoding="utf-8"))
+    token = os.getenv("PATREON_CREATOR_TOKEN")
+    gated = bool(config.get("pilot_post_ids") or config.get("start_at"))
+    now = datetime.now(timezone.utc)
     if args.fixture:
         posts = json.loads(args.fixture.read_text(encoding="utf-8"))
-    elif not (config.get("pilot_post_ids") or config.get("start_at")):
-        posts = []  # A deliberately empty, valid feed until the publishing gate is switched on.
-    else:
-        token = os.getenv("PATREON_CREATOR_TOKEN")
-        if not token:
-            raise SystemExit("PATREON_CREATOR_TOKEN is not configured; the last good feed remains published.")
+    elif token:
         posts = get_posts(token, os.getenv("PATREON_CAMPAIGN_ID", ""))
-    items = select(posts, config, datetime.now(timezone.utc))
+        if not gated:
+            probe = select(posts, {"series":config["series"], "start_at":"2000-01-01T00:00:00Z"}, now)
+            print(f"Authenticated Kitacchi TL Patreon API; {len(probe)} eligible public releases (up to 100). No releases published during this check.")
+            for when, post_id, code, chapter, url in probe[:5]:
+                print(f"Public candidate: {SERIES[code]} Chapter {chapter}, {when.isoformat()}, {url}")
+    elif gated:
+        raise SystemExit("PATREON_CREATOR_TOKEN is not configured; the last good feed remains published.")
+    else:
+        posts = []
+    items = select(posts, config, now)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_bytes(render(items))
     print(f"Generated RSS with {len(items)} eligible releases.")
