@@ -1,0 +1,161 @@
+"""Turn public, verified KitacchiTL Patreon releases into RSS 2.0."""
+import argparse
+import json
+import os
+import re
+from datetime import datetime, timezone
+from email.utils import format_datetime
+from pathlib import Path
+from urllib.parse import urlencode, urljoin, urlsplit
+from urllib.request import Request, HTTPRedirectHandler, build_opener
+from xml.etree import ElementTree as ET
+
+API = "https://www.patreon.com/api/oauth2/v2/"
+PROFILE = "https://www.patreon.com/KitacchiTL"
+FEED = "https://kitacchi06792.github.io/kitacchi-releases/feed.xml"
+SERIES = {
+    "dps": "Divine Pet Supplier",
+    "copw": "Chronicles of Primordial Wars",
+    "qingshan": "Qingshan",
+    "18loh": "The Eighteen Levels of Hell: Lying Is Forbidden Here",
+}
+TITLE = re.compile(r"^(dps|copw|qingshan|18loh)\s*[-:–—]?\s+(?:chapter|ch\.?)\s*([0-9]+(?:\.[0-9]+)?[AB]?)(?=\s*(?:$|[:.\-–—]))", re.I)
+POST_PATH = re.compile(r"^/(?:kitacchitl/)?posts/[A-Za-z0-9_-]+$", re.I)
+ATOM = "http://www.w3.org/2005/Atom"
+ET.register_namespace("atom", ATOM)
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+def get_posts(token, campaign):
+    """Read only documented post metadata; never fetch bodies or member data."""
+    if not re.fullmatch(r"[0-9]+", campaign):
+        raise ValueError("Set PATREON_CAMPAIGN_ID to a numeric campaign ID.")
+    endpoint = f"/api/oauth2/v2/campaigns/{campaign}/posts"
+    url = API + f"campaigns/{campaign}/posts?" + urlencode({
+        "fields[post]": "title,url,published_at,is_public",
+        "page[count]": "50",
+    })
+    opener = build_opener(NoRedirect)
+    seen = set()
+    posts = []
+    while url:
+        u = urlsplit(url)
+        if (u.scheme, u.netloc, u.path) != ("https", "www.patreon.com", endpoint) or url in seen or len(seen) >= 80:
+            raise ValueError("Patreon pagination failed validation; keep the previous feed.")
+        seen.add(url)
+        req = Request(url, headers={"Authorization": f"Bearer {token}", "Accept": "application/json"})
+        with opener.open(req, timeout=25) as response:
+            data = json.load(response)
+        if not isinstance(data.get("data"), list):
+            raise ValueError("Patreon returned an unexpected response; keep the previous feed.")
+        posts.extend(data["data"])
+        onward = (data.get("links") or {}).get("next")
+        url = urljoin(url, onward) if onward else None
+    return posts
+
+def iso(s):
+    date = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    if date.tzinfo is None:
+        raise ValueError("Publication time must specify a timezone.")
+    return date.astimezone(timezone.utc)
+
+def clean_post_url(raw, post_id):
+    if not isinstance(raw, str) or not raw:
+        return None
+    parsed = urlsplit(urljoin(PROFILE + "/", raw))
+    if parsed.scheme != "https" or parsed.netloc.lower() not in ("www.patreon.com", "patreon.com"):
+        return None
+    path = parsed.path.rstrip("/")
+    if not POST_PATH.fullmatch(path) or not re.search(rf"(?:/|-){re.escape(post_id)}$", path):
+        return None
+    return "https://www.patreon.com" + path
+
+def chapter_id(raw):
+    number, dot, suffix = raw.partition(".")
+    match = re.fullmatch(r"([0-9]+)([AB]?)", suffix if dot else number, re.I)
+    if dot:
+        return f"{int(number)}.{int(match[1])}{match[2].upper()}"
+    return f"{int(match[1])}{match[2].upper()}"
+
+def select(posts, config, now):
+    cutoff = iso(config["start_at"]) if config.get("start_at") else None
+    pilots = set(map(str, config.get("pilot_post_ids", [])))
+    approved_series = set(config.get("series", []))
+    if not approved_series <= SERIES.keys():
+        raise ValueError("Unrecognized series code in feed configuration.")
+    picks = []
+    for post in posts:
+        attrs = post.get("attributes") or {}
+        if post.get("type") != "post" or attrs.get("is_public") is not True:
+            continue
+        matched = TITLE.match((attrs.get("title") or "").strip())
+        if not matched:
+            continue
+        code = matched[1].lower()
+        if code not in approved_series:
+            continue
+        p_id = str(post.get("id", ""))
+        if not p_id.isascii() or not p_id.isdecimal() or not attrs.get("published_at"):
+            continue
+        when = iso(attrs["published_at"])
+        if when > now or (p_id not in pilots and (cutoff is None or when < cutoff)):
+            continue
+        url = clean_post_url(attrs.get("url"), p_id)
+        if url:
+            picks.append((when, p_id, code, chapter_id(matched[2]), url))
+    picks.sort(key=lambda p: (p[0], int(p[1])), reverse=True)
+    seen, chapters, result = set(), set(), []
+    for pick in picks:
+        _, post_id, series, chapter, _ = pick
+        if post_id not in seen and (series, chapter) not in chapters:
+            result.append(pick)
+            seen.add(post_id)
+            chapters.add((series, chapter))
+    return result[:100]
+
+def render(items):
+    root = ET.Element("rss", version="2.0")
+    channel = ET.SubElement(root, "channel")
+    ET.SubElement(channel, "title").text = "Kitacchi TL - Public Chapter Releases"
+    ET.SubElement(channel, "link").text = PROFILE
+    ET.SubElement(channel, "description").text = "Public Patreon chapter releases from Kitacchi TL."
+    ET.SubElement(channel, "language").text = "en"
+    ET.SubElement(channel, f"{{{ATOM}}}link", href=FEED, rel="self", type="application/rss+xml")
+    if items:
+        ET.SubElement(channel, "lastBuildDate").text = format_datetime(items[0][0], usegmt=True)
+    for when, post_id, series, chapter, url in items:
+        item = ET.SubElement(channel, "item")
+        name = SERIES[series]
+        ET.SubElement(item, "title").text = f"{name} - Chapter {chapter}"
+        ET.SubElement(item, "link").text = url
+        ET.SubElement(item, "guid", isPermaLink="false").text = f"patreon:post:{post_id}"
+        ET.SubElement(item, "pubDate").text = format_datetime(when, usegmt=True)
+        ET.SubElement(item, "description").text = f"Public release of {name}, Chapter {chapter}."
+    ET.indent(root)
+    return ET.tostring(root, encoding="utf-8", xml_declaration=True) + b"\n"
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--fixture", type=Path, help="Use local public-metadata fixtures instead of Patreon")
+    parser.add_argument("--config", type=Path, default=Path("release-config.json"))
+    parser.add_argument("--out", type=Path, default=Path("public/feed.xml"))
+    args = parser.parse_args()
+    config = json.loads(args.config.read_text(encoding="utf-8"))
+    if args.fixture:
+        posts = json.loads(args.fixture.read_text(encoding="utf-8"))
+    elif not (config.get("pilot_post_ids") or config.get("start_at")):
+        posts = []  # A deliberately empty, valid feed until the publishing gate is switched on.
+    else:
+        token = os.getenv("PATREON_CREATOR_TOKEN")
+        if not token:
+            raise SystemExit("PATREON_CREATOR_TOKEN is not configured; the last good feed remains published.")
+        posts = get_posts(token, os.getenv("PATREON_CAMPAIGN_ID", ""))
+    items = select(posts, config, datetime.now(timezone.utc))
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_bytes(render(items))
+    print(f"Generated RSS with {len(items)} eligible releases.")
+
+if __name__ == "__main__":
+    main()

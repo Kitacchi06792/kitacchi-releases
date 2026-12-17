@@ -1,0 +1,48 @@
+import unittest
+from datetime import datetime, timezone
+from xml.etree import ElementTree as ET
+from feed import select, render
+
+NOW = datetime(2027, 1, 1, tzinfo=timezone.utc)
+
+def post(id, title="DPS Chapter 2", public=True, date="2026-12-17T02:00:00Z", url=None):
+    return {"type": "post", "id": str(id), "attributes": {
+        "title": title, "is_public": public, "published_at": date,
+        "url": url or f"/KitacchiTL/posts/dps-chapter-{id}?collection=123",
+    }}
+
+class FeedTests(unittest.TestCase):
+    def test_empty_is_safe_and_valid(self):
+        self.assertEqual(select([post(123)], {"series": ["dps"]}, NOW), [])
+        self.assertEqual(ET.fromstring(render([])).findall("channel/item"), [])
+
+    def test_pilot_filters_locked_unknown_and_other_series(self):
+        records = [post(101, "DPS Chapter 01"), post(102, public=False),
+                   post(103, public=None), post(104, "Qingshan Chapter 3"),
+                   post(105), post(106, "DPS Announcement")]
+        result = select(records, {"series":["dps"], "pilot_post_ids":["101","102","103","104","106"]}, NOW)
+        root = ET.fromstring(render(result))
+        items = root.findall("channel/item")
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0].findtext("title"), "Divine Pet Supplier - Chapter 1")
+        self.assertEqual(items[0].findtext("guid"), "patreon:post:101")
+        self.assertNotIn("?", items[0].findtext("link"))
+
+    def test_cutoff_dedupe_date_sort_and_host(self):
+        records = [post(101, "COPW Chapter 2", date="2026-12-17T12:00:00+05:30"),
+                   post(102, "COPW Chapter 2", date="2026-12-17T02:00:00Z"),
+                   post(98, "COPW Chapter 3", date="2026-12-16T02:00:00Z"),
+                   post(97, "COPW Chapter 4", date="2027-12-17T02:00:00Z"),
+                   post(96, "COPW Chapter 5", url="https://example.com/posts/chapter-96"),
+                   post(95, "COPW Chapter 6", url="https://www.patreon.com/posts/chapter-999"),
+                   post(94, "COPW Chapter 7", url="https://www.patreon.com/OtherUser/posts/chapter-94"),
+                   post(112, "DPS Chapter 12A", date="2026-12-17T02:00:00Z")]
+        config = {"series":["copw", "dps"], "start_at":"2026-12-17T00:00:00Z"}
+        result = select(records, config, NOW)
+        self.assertEqual([r[1] for r in result], ["101","112"])
+        xml = ET.fromstring(render(result))
+        self.assertEqual(xml.findtext("channel/item/pubDate"), "Thu, 17 Dec 2026 06:30:00 GMT")
+        self.assertEqual(xml.findall("channel/item")[1].findtext("title"), "Divine Pet Supplier - Chapter 12A")
+
+if __name__ == "__main__":
+    unittest.main()
