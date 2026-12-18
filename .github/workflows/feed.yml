@@ -1,10 +1,9 @@
 name: Publish public release RSS
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
   schedule:
-    - cron: "17 * * * *"
+    # 22:00 Asia/Kolkata (16:30 UTC), once per day.
+    - cron: "30 16 * * *"
 permissions:
   contents: read
   pages: write
