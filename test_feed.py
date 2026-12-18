@@ -71,5 +71,32 @@ class FeedTests(unittest.TestCase):
         cfg["pilot_post_ids"] = ["101"]
         self.assertEqual(len(select(records, cfg, NOW)), 1)
 
+    def test_manual_dps_schedule_keeps_backfill_and_skips_locked_future_and_unlisted(self):
+        now = datetime(2026, 12, 18, 16, 30, tzinfo=timezone.utc)
+        published = "2026-12-07T11:00:00Z"
+        records = [
+            post(101, "DPS Chapter 25", date=published),
+            post(102, "DPS Chapter 26", date=published),
+            post(103, "DPS Chapter 27", date=published),
+            post(104, "DPS Chapter 28", date=published, public=False),
+            post(105, "DPS Chapter 29", date=published),
+            post(106, "COPW Chapter 30", date=published),
+        ]
+        cfg = {"series": ["dps", "copw"], "start_at": "2000-01-01T00:00:00Z",
+               "verified_public_release_dates": {"101": "2026-12-18T03:30:00Z"},
+               "dps_public_release_schedule": {
+                   "26": "2026-12-18T21:00:00+05:30",
+                   "27": "2026-12-19T09:00:00+05:30",
+                   "28": "2026-12-18T09:00:00+05:30",
+               }}
+        items = ET.fromstring(render(select(records, cfg, now))).findall("channel/item")
+        self.assertEqual([i.findtext("title") for i in items], [
+            "Divine Pet Supplier - Chapter 26", "Divine Pet Supplier - Chapter 25",
+            "Chronicles of Primordial Wars - Chapter 30",
+        ])
+        self.assertEqual(items[0].findtext("pubDate"), "Fri, 18 Dec 2026 15:30:00 GMT")
+        self.assertEqual(items[0].findtext("guid"), items[0].findtext("link"))
+        self.assertEqual(items[2].findtext("pubDate"), "Mon, 07 Dec 2026 11:00:00 GMT")
+
 if __name__ == "__main__":
     unittest.main()
