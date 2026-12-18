@@ -155,7 +155,7 @@ def select(posts, config, now):
             result.append(pick)
             seen.add(post_id)
             chapters.add((series, chapter))
-    return result
+    return result[:100]
 
 def render(items):
     root = ET.Element("rss", version="2.0")
