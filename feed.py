@@ -110,6 +110,8 @@ def select(posts, config, now):
     pilots = set(map(str, config.get("pilot_post_ids", [])))
     approved_series = set(config.get("series", []))
     public_dates = {str(k): iso(v) for k, v in config.get("verified_public_release_dates", {}).items()}
+    dps_schedule = {chapter_id(k): iso(v) for k, v in config.get("dps_public_release_schedule", {}).items()}
+    require_dps_date = "dps_public_release_schedule" in config
     if not approved_series <= SERIES.keys():
         raise ValueError("Unrecognized series code in feed configuration.")
     picks = []
@@ -126,17 +128,25 @@ def select(posts, config, now):
         p_id = str(post.get("id", ""))
         if not p_id.isascii() or not p_id.isdecimal() or not attrs.get("published_at"):
             continue
-        # Patreon API v2 has no separate unlock field. Prefer a verified unlock
-        # date when available, otherwise retain the API timestamp.
+        chapter = chapter_id(matched[2])
+        # Keep verified per-post dates for the back catalog. New DPS chapters
+        # require a manually entered public date, not the paid posting date.
         published = iso(attrs["published_at"])
-        when = public_dates.get(p_id, published)
+        when = public_dates.get(p_id)
+        if when is None:
+            if code == "dps" and require_dps_date:
+                when = dps_schedule.get(chapter)
+                if when is None:
+                    continue
+            else:
+                when = published
         if when < published:
             raise ValueError(f"Public unlock precedes original publication for post {p_id}.")
         if when > now or (p_id not in pilots and (cutoff is None or when < cutoff)):
             continue
         url = clean_post_url(attrs.get("url"), p_id)
         if url:
-            picks.append((when, p_id, code, chapter_id(matched[2]), url))
+            picks.append((when, p_id, code, chapter, url))
     picks.sort(key=lambda p: (p[0], int(p[1])), reverse=True)
     seen, chapters, result = set(), set(), []
     for pick in picks:
