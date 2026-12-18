@@ -98,5 +98,17 @@ class FeedTests(unittest.TestCase):
         self.assertEqual(items[0].findtext("guid"), items[0].findtext("link"))
         self.assertEqual(items[2].findtext("pubDate"), "Mon, 07 Dec 2026 11:00:00 GMT")
 
+    def test_feed_caps_sorted_unique_eligible_releases_at_100(self):
+        records = [post(1000 + n, f"COPW Chapter {n}") for n in range(1, 103)]
+        records.extend([
+            post(999, "COPW Chapter 1", date="2026-12-18T02:00:00Z"),
+            post(2000, "COPW Chapter 102"),
+            post(2001, "COPW Chapter 103", public=False),
+        ])
+        cfg = {"series": ["copw"], "start_at": "2000-01-01T00:00:00Z"}
+        items = ET.fromstring(render(select(records, cfg, NOW))).findall("channel/item")
+        numbers = [int(item.findtext("title").split()[-1]) for item in items]
+        self.assertEqual(numbers, [1, *range(102, 3, -1)])
+
 if __name__ == "__main__":
     unittest.main()
