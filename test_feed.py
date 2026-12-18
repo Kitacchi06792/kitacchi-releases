@@ -29,6 +29,19 @@ class FeedTests(unittest.TestCase):
         self.assertEqual(items[0].find("guid").get("isPermaLink"), "true")
         self.assertNotIn("?", items[0].findtext("link"))
 
+    def test_every_release_has_novel_updates_creator(self):
+        records = [post(101), post(102, "COPW Chapter 3"), post(103, "Qingshan Chapter 4")]
+        result = select(records, {
+            "series": ["dps", "copw", "qingshan"], "start_at": "2026-12-16T00:00:00Z",
+        }, NOW)
+        xml = render(result)
+        items = ET.fromstring(xml).findall("channel/item")
+        self.assertEqual(len(items), 3)
+        for item in items:
+            creators = item.findall("{http://purl.org/dc/elements/1.1/}creator")
+            self.assertEqual([creator.text for creator in creators], ["Kitacchi TL"])
+        self.assertEqual(xml.count(b"<dc:creator><![CDATA[Kitacchi TL]]></dc:creator>"), 3)
+
     def test_cutoff_dedupe_date_sort_and_host(self):
         records = [post(101, "COPW Chapter 2", date="2026-12-17T12:00:00+05:30"),
                    post(102, "COPW Chapter 2", date="2026-12-17T02:00:00Z"),
