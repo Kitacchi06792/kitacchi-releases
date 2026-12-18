@@ -22,7 +22,9 @@ SERIES = {
 TITLE = re.compile(r"^(dps|copw|qingshan|18loh)\s*[-:–—]?\s+(?:chapter|ch\.?)\s*([0-9]+(?:\.[0-9]+)?[AB]?)(?=\s*(?:$|[:.\-–—]))", re.I)
 POST_PATH = re.compile(r"^/(?:kitacchitl/)?posts/[A-Za-z0-9_-]+$", re.I)
 ATOM = "http://www.w3.org/2005/Atom"
+DC = "http://purl.org/dc/elements/1.1/"
 ET.register_namespace("atom", ATOM)
+ET.register_namespace("dc", DC)
 
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -159,12 +161,18 @@ def render(items):
         item = ET.SubElement(channel, "item")
         name = SERIES[series]
         ET.SubElement(item, "title").text = f"{name} - Chapter {chapter}"
+        ET.SubElement(item, f"{{{DC}}}creator").text = "Kitacchi TL"
         ET.SubElement(item, "link").text = url
         ET.SubElement(item, "guid", isPermaLink="true").text = url
         ET.SubElement(item, "pubDate").text = format_datetime(when, usegmt=True)
         ET.SubElement(item, "description").text = f"Read {name}, Chapter {chapter}, free on Patreon."
     ET.indent(root)
-    return ET.tostring(root, encoding="utf-8", xml_declaration=True) + b"\n"
+    xml = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+    # Novel Updates requests CDATA for this fixed creator value.
+    return xml.replace(
+        b"<dc:creator>Kitacchi TL</dc:creator>",
+        b"<dc:creator><![CDATA[Kitacchi TL]]></dc:creator>",
+    ) + b"\n"
 
 def main():
     parser = argparse.ArgumentParser()
