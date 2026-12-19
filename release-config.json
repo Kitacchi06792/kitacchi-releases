@@ -6,6 +6,7 @@
   ],
   "pilot_post_ids": [],
   "start_at": "2000-01-01T00:00:00Z",
+  "dps_auto_from_chapter": 28,
   "dps_public_release_schedule": {
     "26": "2026-12-18T21:00:00+05:30",
     "27": "2026-12-19T09:00:00+05:30"

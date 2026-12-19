@@ -3,8 +3,9 @@ import argparse
 import json
 import os
 import re
-from datetime import datetime, timezone
-from email.utils import format_datetime
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+from email.utils import format_datetime, parsedate_to_datetime
 from pathlib import Path
 from urllib.parse import urlencode, urljoin, urlsplit
 from urllib.request import Request, HTTPRedirectHandler, build_opener
@@ -23,6 +24,8 @@ TITLE = re.compile(r"^(dps|copw|qingshan|18loh)\s*[-:–—]?\s+(?:chapter|ch\.?
 POST_PATH = re.compile(r"^/(?:kitacchitl/)?posts/[A-Za-z0-9_-]+$", re.I)
 ATOM = "http://www.w3.org/2005/Atom"
 DC = "http://purl.org/dc/elements/1.1/"
+STATE_PREFIX = "kitacchi-first-public-v1 "
+IST = ZoneInfo("Asia/Kolkata")
 ET.register_namespace("atom", ATOM)
 ET.register_namespace("dc", DC)
 
@@ -105,13 +108,63 @@ def chapter_id(raw):
         return f"{int(number)}.{int(match[1])}{match[2].upper()}"
     return f"{int(match[1])}{match[2].upper()}"
 
-def select(posts, config, now):
+def previous_public_dates(xml, now):
+    """Read stable public-only dates from the last successfully deployed feed."""
+    parser = ET.XMLParser(target=ET.TreeBuilder(insert_comments=True))
+    root = ET.fromstring(xml, parser=parser)
+    channel = root.find("channel")
+    if root.tag != "rss" or channel is None or channel.findtext("title") != "Kitacchi TL - Public Chapter Releases":
+        raise ValueError("Previous feed failed validation; keep the last deployment.")
+    state = [node.text for node in channel if node.tag is ET.Comment
+             and (node.text or "").startswith(STATE_PREFIX)]
+    if len(state) > 1:
+        raise ValueError("Duplicate previous-feed date state.")
+    if state:
+        raw = json.loads(state[0][len(STATE_PREFIX):])
+        if not isinstance(raw, dict):
+            raise ValueError("Malformed previous-feed date state.")
+        result = {key: datetime.fromisoformat(value.replace("Z", "+00:00")) for key, value in raw.items()
+                  if re.fullmatch(r"[0-9]+", key) and isinstance(value, str)}
+        if len(result) != len(raw) or any(when.tzinfo is None or when > now for when in result.values()):
+            raise ValueError("Invalid previous-feed date state.")
+        return result
+    # Migration from the existing feed, before this state was written.
+    result = {}
+    for item in channel.findall("item"):
+        name, sep, chapter = (item.findtext("title") or "").rpartition(" - Chapter ")
+        if not sep or name not in SERIES.values() or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?[AB]?", chapter):
+            continue
+        link = item.findtext("link") or ""
+        match = re.search(r"(?:/|-)([0-9]+)$", link)
+        if not match or clean_post_url(link, match[1]) != link:
+            raise ValueError("Invalid DPS link in previous feed.")
+        when = parsedate_to_datetime(item.findtext("pubDate"))
+        if when.tzinfo is None or when > now:
+            raise ValueError("Invalid DPS date in previous feed.")
+        result[match[1]] = when
+    if not result:
+        raise ValueError("Previous feed has no chapter dates to migrate.")
+    return result
+
+def fetch_previous_feed():
+    request = Request(FEED, headers={"Accept": "application/rss+xml, application/xml",
+                                    "Cache-Control": "no-cache"})
+    with build_opener(NoRedirect).open(request, timeout=25) as response:
+        body = response.read(4_000_001)
+    if len(body) > 4_000_000:
+        raise ValueError("Previous RSS feed is unexpectedly large.")
+    return body
+
+def select(posts, config, now, first_public=None):
     cutoff = iso(config["start_at"]) if config.get("start_at") else None
     pilots = set(map(str, config.get("pilot_post_ids", [])))
     approved_series = set(config.get("series", []))
     public_dates = {str(k): iso(v) for k, v in config.get("verified_public_release_dates", {}).items()}
     dps_schedule = {chapter_id(k): iso(v) for k, v in config.get("dps_public_release_schedule", {}).items()}
     require_dps_date = "dps_public_release_schedule" in config
+    auto_from = config.get("dps_auto_from_chapter")
+    if auto_from is not None and (type(auto_from) is not int or auto_from < 1 or first_public is None):
+        raise ValueError("Automatic DPS dates require a positive chapter number and loaded state.")
     if not approved_series <= SERIES.keys():
         raise ValueError("Unrecognized series code in feed configuration.")
     picks = []
@@ -129,16 +182,25 @@ def select(posts, config, now):
         if not p_id.isascii() or not p_id.isdecimal() or not attrs.get("published_at"):
             continue
         chapter = chapter_id(matched[2])
-        # Keep verified per-post dates for the back catalog. New DPS chapters
-        # require a manually entered public date, not the paid posting date.
+        # Preserve issued dates. New public releases use their first observed IST time.
         published = iso(attrs["published_at"])
-        when = public_dates.get(p_id)
+        prior = first_public.get(p_id) if auto_from is not None else None
+        when = prior if prior is not None else public_dates.get(p_id)
+        automatic = False
         if when is None:
-            if code == "dps" and require_dps_date:
+            if code == "dps":
                 when = dps_schedule.get(chapter)
-                if when is None:
+                automatic = (when is None and auto_from is not None
+                             and int(re.match(r"[0-9]+", chapter)[0]) >= auto_from)
+                if when is None and not automatic and require_dps_date:
                     continue
             else:
+                automatic = auto_from is not None
+            if automatic:
+                if published > now:
+                    continue
+                when = now.astimezone(IST)
+            if when is None:
                 when = published
         if when < published:
             raise ValueError(f"Public unlock precedes original publication for post {p_id}.")
@@ -146,6 +208,8 @@ def select(posts, config, now):
             continue
         url = clean_post_url(attrs.get("url"), p_id)
         if url:
+            if automatic:
+                first_public.setdefault(p_id, when)
             picks.append((when, p_id, code, chapter, url))
     picks.sort(key=lambda p: (p[0], int(p[1])), reverse=True)
     seen, chapters, result = set(), set(), []
@@ -157,7 +221,7 @@ def select(posts, config, now):
             chapters.add((series, chapter))
     return result[:100]
 
-def render(items):
+def render(items, first_public=None):
     root = ET.Element("rss", version="2.0")
     channel = ET.SubElement(root, "channel")
     ET.SubElement(channel, "title").text = "Kitacchi TL - Public Chapter Releases"
@@ -166,7 +230,11 @@ def render(items):
     ET.SubElement(channel, "language").text = "en"
     ET.SubElement(channel, f"{{{ATOM}}}link", href=FEED, rel="self", type="application/rss+xml")
     if items:
-        ET.SubElement(channel, "pubDate").text = format_datetime(items[0][0], usegmt=True)
+        ET.SubElement(channel, "pubDate").text = format_datetime(items[0][0], usegmt=items[0][0].utcoffset() == timedelta(0))
+    if first_public is not None:
+        # Publish date memory atomically with RSS; XML readers ignore comments.
+        dates = {post_id: stamp.isoformat() for post_id, stamp in first_public.items()}
+        channel.append(ET.Comment(STATE_PREFIX + json.dumps(dates, sort_keys=True, separators=(",", ":"))))
     for when, post_id, series, chapter, url in items:
         item = ET.SubElement(channel, "item")
         name = SERIES[series]
@@ -174,7 +242,7 @@ def render(items):
         ET.SubElement(item, f"{{{DC}}}creator").text = "Kitacchi TL"
         ET.SubElement(item, "link").text = url
         ET.SubElement(item, "guid", isPermaLink="true").text = url
-        ET.SubElement(item, "pubDate").text = format_datetime(when, usegmt=True)
+        ET.SubElement(item, "pubDate").text = format_datetime(when, usegmt=when.utcoffset() == timedelta(0))
         ET.SubElement(item, "description").text = f"Read {name}, Chapter {chapter}, free on Patreon."
     ET.indent(root)
     xml = ET.tostring(root, encoding="utf-8", xml_declaration=True)
@@ -188,6 +256,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--fixture", type=Path, help="Use local public-metadata fixtures instead of Patreon")
     parser.add_argument("--config", type=Path, default=Path("release-config.json"))
+    parser.add_argument("--previous-feed", type=Path, help="Read previous RSS from a file for a local test")
     parser.add_argument("--out", type=Path, default=Path("public/feed.xml"))
     args = parser.parse_args()
     config = json.loads(args.config.read_text(encoding="utf-8"))
@@ -207,9 +276,15 @@ def main():
         raise SystemExit("PATREON_CREATOR_TOKEN is not configured; the last good feed remains published.")
     else:
         posts = []
-    items = select(posts, config, now)
+    state = None
+    if config.get("dps_auto_from_chapter") is not None:
+        if args.fixture and not args.previous_feed:
+            parser.error("--previous-feed is required with an automatic DPS fixture")
+        prior = args.previous_feed.read_bytes() if args.previous_feed else fetch_previous_feed()
+        state = previous_public_dates(prior, now)
+    items = select(posts, config, now, state)
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_bytes(render(items))
+    args.out.write_bytes(render(items, state))
     print(f"Generated RSS with {len(items)} eligible releases.")
 
 if __name__ == "__main__":
