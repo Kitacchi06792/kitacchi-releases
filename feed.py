@@ -160,6 +160,8 @@ def select(posts, config, now, first_public=None):
     pilots = set(map(str, config.get("pilot_post_ids", [])))
     approved_series = set(config.get("series", []))
     public_dates = {str(k): iso(v) for k, v in config.get("verified_public_release_dates", {}).items()}
+    corrections = {str(k): iso(v).astimezone(IST)
+                   for k, v in config.get("corrected_public_release_dates", {}).items()}
     dps_schedule = {chapter_id(k): iso(v) for k, v in config.get("dps_public_release_schedule", {}).items()}
     require_dps_date = "dps_public_release_schedule" in config
     auto_from = config.get("dps_auto_from_chapter")
@@ -185,7 +187,7 @@ def select(posts, config, now, first_public=None):
         # Preserve issued dates. New public releases use their first observed IST time.
         published = iso(attrs["published_at"])
         prior = first_public.get(p_id) if auto_from is not None else None
-        when = prior if prior is not None else public_dates.get(p_id)
+        when = corrections.get(p_id, prior if prior is not None else public_dates.get(p_id))
         automatic = False
         if when is None:
             if code == "dps":
@@ -208,8 +210,11 @@ def select(posts, config, now, first_public=None):
             continue
         url = clean_post_url(attrs.get("url"), p_id)
         if url:
-            if automatic:
-                first_public.setdefault(p_id, when)
+            if first_public is not None:
+                if p_id in corrections:
+                    first_public[p_id] = when
+                elif automatic:
+                    first_public.setdefault(p_id, when)
             picks.append((when, p_id, code, chapter, url))
     picks.sort(key=lambda p: (p[0], int(p[1])), reverse=True)
     seen, chapters, result = set(), set(), []

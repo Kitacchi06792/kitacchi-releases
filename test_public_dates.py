@@ -97,3 +97,23 @@ class AutomaticPublicDates(unittest.TestCase):
         self.assertIn(b"19 Dec 2026 03:30:00 GMT", xml20)
         self.assertIn(b"20 Dec 2026 00:10:00 +0530", render(
             select([chapter28], settings, overnight.astimezone(UTC), {})))
+
+    def test_intentional_correction_only_updates_target_and_does_not_unlock(self):
+        ids = ["177599057", "177599150", "177599151", "177599152"]
+        posts = [row(post_id, n, public)
+                 for post_id, n, public in zip(ids, [37, 38, 39, 40], [True, True, True, False])]
+        for post in posts:
+            post["attributes"]["title"] = post["attributes"]["title"].replace("DPS", "COPW")
+        old = datetime(2026, 12, 8, 6, 37, 40, tzinfo=UTC)
+        current = {post_id: old for post_id in ids[:3]}
+        corrected = datetime(2026, 12, 19, 21, 19, 38, tzinfo=IST)
+        settings = dict(config(), series=["copw"],
+                        corrected_public_release_dates={key: corrected.isoformat()
+                            for key in [*ids[:2], ids[3]]})
+        chosen = select(posts, settings, NOW, current)
+        self.assertEqual({item[1]: item[0] for item in chosen},
+                         {ids[0]: corrected, ids[1]: corrected, ids[2]: old})
+        restored = previous_public_dates(render(chosen, current), NOW)
+        self.assertEqual(restored[ids[0]].isoformat(), corrected.isoformat())
+        self.assertEqual(restored[ids[2]], old)
+        self.assertNotIn(ids[3], restored)
